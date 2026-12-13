@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+.DS_Store
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+*.ips
+backup_*/
+restore_pkg/
+fixed_out/
+work_*/
+crashlogs/
