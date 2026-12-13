@@ -56,6 +56,20 @@ Measured on a real post-Wondershare iPhone backup (**779,820 messages** in Whats
 
 ---
 
+## Easiest Way: Let an AI Coding Agent Walk You Through It
+
+Not comfortable running terminal commands yourself? Hand this repo to an AI agent with terminal access (**Claude Code**, **Codex**, **Cursor**, **Antigravity**, etc.) using our ready-to-paste guided prompt in **[AGENT_PROMPT.md](AGENT_PROMPT.md)**.
+
+Or paste this one-liner directly into your agent:
+
+```text
+Follow the step-by-step instructions and safety rules in https://github.com/noorfrhx/whatsapp-ios-fix/blob/main/AGENT_PROMPT.md to diagnose and fix my slow/crashing iOS WhatsApp / WhatsApp Business backup. Guide me one step at a time and ask for my confirmation before running any restore.
+```
+
+The agent will automatically check your installed tools, check your USB cable speed, pull and analyze your WhatsApp crash logs, back up safely without modifying the original, verify 100% row-count parity, and walk you through Find My / Stolen Device Protection before restoring.
+
+---
+
 ## Requirements
 
 * **macOS** (or Linux/Windows with `libimobiledevice` + `pymobiledevice3`)
