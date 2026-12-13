@@ -456,100 +456,82 @@ def repair_chatstorage(src_db: Path, dst_db: Path, fix_pk: bool = True) -> dict:
     }
 
 
-def build_partial_restore_package(
+def build_patched_full_backup(
     src_device_dir: Path,
-    restore_root: Path,
+    patched_root: Path,
     repaired_dbs: dict[str, Path],
 ) -> Path:
     """
-    Build a minimal WhatsApp-only MobileBackup2 restore directory containing ONLY
-    the repaired ChatStorage.sqlite files plus 0-byte -wal and -shm sidecar files
-    (so stale WAL frames on the device cannot replay onto the vacuumed database).
+    Build a complete, Apple-native patched backup copy using filesystem hardlinks
+    (instant & minimal extra disk space on APFS/ext4/NTFS) with ONLY the repaired
+    ChatStorage.sqlite file(s) replaced and their Manifest.db metadata updated.
+
+    Why a full patched backup instead of a stripped Manifest.db v3.3 partial restore:
+    On modern iOS (iOS 17–27+), pushing a stripped Manifest.db v3.3 backup resets
+    Home Screen layout / iOS settings (and with --system --settings can trigger a
+    factory reset). Restoring a complete patched backup via Finder or
+    `idevicebackup2 restore --system --settings` preserves Home Screen layout,
+    settings, apps, photos, and media alongside the repaired WhatsApp database(s).
     """
     udid = src_device_dir.name
-    dst_device_dir = restore_root / udid
+    dst_device_dir = patched_root / udid
     if dst_device_dir.exists():
         shutil.rmtree(dst_device_dir)
     dst_device_dir.mkdir(parents=True, exist_ok=True)
 
-    for fn in ("Info.plist", "Manifest.plist", "Status.plist"):
+    for fn in ("Info.plist", "Manifest.plist", "Status.plist", "Manifest.db"):
         src_p = src_device_dir / fn
         if not src_p.is_file():
             raise SystemExit(f"Required backup metadata file missing: {src_p}")
         shutil.copy2(src_p, dst_device_dir / fn)
 
-    c_src = sqlite3.connect(f"file:{src_device_dir / 'Manifest.db'}?mode=ro", uri=True)
-    c_dst = sqlite3.connect(dst_device_dir / "Manifest.db")
+    con = sqlite3.connect(dst_device_dir / "Manifest.db")
+    replace_fids: dict[str, Path] = {}
     try:
-        c_dst.execute(
-            "CREATE TABLE Files (fileID TEXT PRIMARY KEY, domain TEXT, relativePath TEXT, flags INTEGER, file BLOB)"
-        )
-        c_dst.execute("CREATE TABLE Properties (key TEXT PRIMARY KEY, value BLOB)")
-        c_dst.execute("CREATE INDEX FilesDomainsRelativePathIdx ON Files(domain, relativePath)")
-        c_dst.execute("CREATE INDEX FilesFlagsIdx ON Files(flags)")
-        c_dst.execute("CREATE INDEX FilesRelativePathIdx ON Files(relativePath)")
-
+        cur = con.cursor()
         now = int(time.time())
         for app_key, repaired_db in repaired_dbs.items():
             dom = APP_DOMAINS[app_key]
-            root_row = c_src.execute(
-                "SELECT fileID, domain, relativePath, flags, file FROM Files WHERE domain = ? AND relativePath = ''",
+            row = cur.execute(
+                "SELECT fileID, file FROM Files WHERE domain = ? AND relativePath = 'ChatStorage.sqlite' AND flags = 1",
                 (dom,),
             ).fetchone()
-            if not root_row:
-                raise RuntimeError(f"Root directory entry missing in Manifest.db for {dom}")
-            c_dst.execute("INSERT INTO Files VALUES (?, ?, ?, ?, ?)", root_row)
-
-            orig_row = c_src.execute(
-                "SELECT file FROM Files WHERE domain = ? AND relativePath = 'ChatStorage.sqlite'",
-                (dom,),
-            ).fetchone()
-            if not orig_row:
+            if not row:
                 raise RuntimeError(f"ChatStorage.sqlite entry missing in Manifest.db for {dom}")
-            orig_blob = orig_row[0]
+            fid, orig_blob = row
+            replace_fids[fid] = repaired_db
+            pl = plistlib.loads(orig_blob)
+            meta = pl["$objects"][1]
+            sz = repaired_db.stat().st_size
+            meta["Size"] = sz
+            meta["LastModified"] = now
+            meta["LastStatusChange"] = now
+            if "Digest" in meta:
+                meta["Digest"] = hashlib.sha1(repaired_db.read_bytes()).digest()
+            new_blob = plistlib.dumps(pl, fmt=plistlib.FMT_BINARY)
+            cur.execute("UPDATE Files SET file = ? WHERE fileID = ?", (new_blob, fid))
 
-            def add_entry(rel_path: str, src_file: Path | None) -> None:
-                fid = hashlib.sha1(f"{dom}-{rel_path}".encode("utf-8")).hexdigest()
-                out_dir = dst_device_dir / fid[:2]
-                out_dir.mkdir(parents=True, exist_ok=True)
-                out_file = out_dir / fid
-                if src_file is not None:
-                    shutil.copy2(src_file, out_file)
-                    sz = out_file.stat().st_size
-                else:
-                    out_file.write_bytes(b"")
-                    sz = 0
-                pl = plistlib.loads(orig_blob)
-                pl["$objects"][2] = rel_path
-                meta = pl["$objects"][1]
-                meta["Size"] = sz
-                meta["LastModified"] = now
-                meta["LastStatusChange"] = now
-                # Keep Digest accurate only if the source iOS backup format included one
-                if "Digest" in meta:
-                    meta["Digest"] = hashlib.sha1(out_file.read_bytes()).digest()
-                if src_file is None:
-                    meta["Birth"] = now
-                    meta["InodeNumber"] = meta.get("InodeNumber", 100000) + (
-                        1 if rel_path.endswith("-wal") else 2
-                    )
-                blob = plistlib.dumps(pl, fmt=plistlib.FMT_BINARY)
-                c_dst.execute(
-                    "INSERT INTO Files VALUES (?, ?, ?, 1, ?)",
-                    (fid, dom, rel_path, blob),
-                )
-
-            add_entry("ChatStorage.sqlite", repaired_db)
-            add_entry("ChatStorage.sqlite-wal", None)
-            add_entry("ChatStorage.sqlite-shm", None)
-
-        c_dst.commit()
-        ic = c_dst.execute("PRAGMA integrity_check").fetchall()
+        con.commit()
+        ic = cur.execute("PRAGMA quick_check").fetchall()
         if ic != [("ok",)]:
-            raise RuntimeError(f"Restore Manifest.db integrity_check failed: {ic}")
+            raise RuntimeError(f"Patched Manifest.db quick_check failed: {ic}")
     finally:
-        c_src.close()
-        c_dst.close()
+        con.close()
+
+    # Hardlink all unchanged backup payload files; copy in the repaired SQLite file(s)
+    for entry in os.scandir(src_device_dir):
+        if entry.is_dir() and len(entry.name) == 2:
+            out_sub = dst_device_dir / entry.name
+            out_sub.mkdir(parents=True, exist_ok=True)
+            for f in os.scandir(entry.path):
+                dst_f = out_sub / f.name
+                if f.name in replace_fids:
+                    shutil.copy2(replace_fids[f.name], dst_f)
+                else:
+                    try:
+                        os.link(f.path, dst_f)
+                    except OSError:
+                        shutil.copy2(f.path, dst_f)
 
     return dst_device_dir
 
@@ -614,104 +596,62 @@ def cmd_repair(args: argparse.Namespace) -> int:
                 ratio = (ms_b / ms_a) if ms_a > 0 else 0
                 print(f"    {qname:38s}: {ms_b:7.2f} ms -> {ms_a:6.3f} ms ({ratio:6.0f}x) | {plan_a}")
 
-    restore_root = out_dir / "restore_pkg"
-    pkg_dir = build_partial_restore_package(device_dir, restore_root, repaired_dbs)
-    total_mb = sum(p.stat().st_size for p in pkg_dir.rglob("*") if p.is_file()) / 1024 / 1024
-    print(f"\nWhatsApp-only restore package ready: {restore_root} ({total_mb:.1f} MB)")
+    patched_root = out_dir / "backup_full_fixed"
+    print(f"\nBuilding full patched backup (hardlinked, preserving all settings/apps/photos)...")
+    build_patched_full_backup(device_dir, patched_root, repaired_dbs)
+    print(f"\nFull patched backup ready: {patched_root}")
     print("Your original backup was NOT modified.")
-    print(f"Next step (after force-closing WhatsApp and turning off Find My iPhone):")
-    print(f"  python3 {Path(__file__).name} restore {restore_root}")
+    print("Next step (after force-closing WhatsApp and turning off Find My iPhone):")
+    print(f"  python3 {Path(__file__).name} restore {patched_root}")
     return 0
 
 
 def cmd_restore(args: argparse.Namespace) -> int:
-    restore_root = Path(args.restore_pkg).expanduser().resolve()
-    device_dir = resolve_backup_device_dir(restore_root)
+    backup_root = Path(args.backup_dir).expanduser().resolve()
+    device_dir = resolve_backup_device_dir(backup_root)
     backup_parent = device_dir.parent
     udid = args.udid or device_dir.name
 
-    # Sanity check: verify Manifest.db only contains WhatsApp domains
+    # Sanity check: ensure this is a COMPLETE backup (contains HomeDomain + WhatsApp),
+    # NOT a stripped Manifest.db v3.3 partial backup (which resets settings/Home Screen).
     con = sqlite3.connect(f"file:{device_dir / 'Manifest.db'}?mode=ro", uri=True)
     try:
-        rows = con.execute("SELECT domain, relativePath, flags FROM Files").fetchall()
+        total_rows = con.execute("SELECT COUNT(*) FROM Files").fetchone()[0]
+        has_home = con.execute(
+            "SELECT 1 FROM Files WHERE domain = 'HomeDomain' LIMIT 1"
+        ).fetchone() is not None
     finally:
         con.close()
 
-    allowed_domains = set(APP_DOMAINS.values())
-    unexpected = [r for r in rows if r[0] not in allowed_domains]
-    if unexpected:
+    if not has_home:
         raise SystemExit(
-            f"Refusing to run partial restore: Manifest.db contains non-WhatsApp entries: {unexpected[:5]}"
+            "Refusing to restore a stripped Manifest.db without HomeDomain "
+            "(restoring a stripped v3.3 Manifest.db resets iOS settings and Home Screen layout). "
+            "Use the full patched backup generated by `repair` instead."
+        )
+
+    if not shutil.which("idevicebackup2"):
+        raise SystemExit(
+            "`idevicebackup2` not found. Install libimobiledevice (`brew install libimobiledevice`) "
+            "or restore the patched backup via Finder."
         )
 
     print(f"Target UDID: {udid}")
-    print(f"Restore package: {device_dir} ({len(rows)} manifest entries, WhatsApp domains only)")
-    print("Restore options: RemoveItemsNotRestored=False, RestorePreserveSettings=True,")
-    print("                 RestorePreserveCameraRoll=True, RestoreSystemFiles=False, skip_apps=True")
+    print(f"Patched full backup: {device_dir} ({total_rows:,} manifest entries)")
+    print("Command: idevicebackup2 restore --system --settings ...")
 
     if not args.yes:
         print("\nPre-flight checklist:")
-        print("  1. You have an untouched full backup of your iPhone.")
+        print("  1. You have an untouched copy of your original full backup.")
         print("  2. WhatsApp / WA Business are force-closed on your iPhone.")
         print("  3. Find My iPhone is temporarily turned OFF.")
-        ans = input("\nType RESTORE to push the repaired WhatsApp database(s) to your iPhone: ").strip()
+        ans = input("\nType RESTORE to restore the patched full backup to your iPhone: ").strip()
         if ans != "RESTORE":
             print("Aborted.")
             return 1
 
-    # Invoke pymobiledevice3 with explicit RestorePreserveCameraRoll=True & partial-restore options
-    runner_code = """
-import asyncio, plistlib, sys
-from pathlib import Path
-from pymobiledevice3.lockdown import create_using_usbmux
-from pymobiledevice3.services.afc import AfcService
-from pymobiledevice3.services.mobilebackup2 import Mobilebackup2Service
-from pymobiledevice3.services.notification_proxy import NotificationProxyService
-
-async def main():
-    backup_dir = Path(sys.argv[1])
-    udid = sys.argv[2]
-    lockdown = await create_using_usbmux(serial=udid)
-    service = Mobilebackup2Service(lockdown)
-    async with (
-        service.device_link(backup_dir) as dl,
-        NotificationProxyService(lockdown) as np,
-        AfcService(lockdown) as afc,
-        service._backup_lock(afc, np),
-    ):
-        options = {
-            "RestoreShouldReboot": True,
-            "RestoreDontCopyBackup": True,
-            "RestorePreserveSettings": True,
-            "RestorePreserveCameraRoll": True,
-            "RestoreSystemFiles": False,
-            "RemoveItemsNotRestored": False,
-        }
-        await dl.send_process_message({
-            "MessageName": "Restore",
-            "TargetIdentifier": lockdown.udid,
-            "SourceIdentifier": udid,
-            "Options": options,
-        })
-        await service._request_app_reinstall(afc, None)
-        last_pct = -1
-        def on_progress(pct):
-            nonlocal last_pct
-            ipct = int(pct)
-            if ipct != last_pct:
-                last_pct = ipct
-                print(f"Restore progress: {ipct}%", flush=True)
-        await dl.dl_loop(on_progress)
-    print("Restore complete! Your iPhone will now reboot.")
-
-asyncio.run(main())
-"""
-    cmd = (
-        ["uvx", "--from", "pymobiledevice3", "python3", "-c", runner_code, str(backup_parent), udid]
-        if shutil.which("uvx")
-        else [sys.executable, "-c", runner_code, str(backup_parent), udid]
-    )
-    print(f"Running partial MobileBackup2 restore via {'uvx pymobiledevice3' if shutil.which('uvx') else sys.executable}...")
+    cmd = ["idevicebackup2", "-u", udid, "restore", "--system", "--settings", str(backup_parent)]
+    print("Running:", " ".join(cmd))
     proc = subprocess.run(cmd)
     return proc.returncode
 
@@ -728,14 +668,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_diag.add_argument("--app", choices=("whatsapp", "business", "both"), default="both")
     p_diag.set_defaults(func=cmd_diagnose)
 
-    p_rep = sub.add_parser("repair", help="Repair copies of ChatStorage.sqlite and build a WhatsApp-only restore package.")
+    p_rep = sub.add_parser("repair", help="Repair copies of ChatStorage.sqlite and build a full patched backup ready to restore.")
     p_rep.add_argument("path", help="Path to an unencrypted iOS backup directory OR directly to a ChatStorage.sqlite file.")
-    p_rep.add_argument("--out", "-o", required=True, help="Output directory for repaired SQLite file(s) and restore_pkg/.")
+    p_rep.add_argument("--out", "-o", required=True, help="Output directory for repaired SQLite file(s) and backup_full_fixed/.")
     p_rep.add_argument("--app", choices=("whatsapp", "business", "both"), default="both")
     p_rep.set_defaults(func=cmd_repair)
 
-    p_res = sub.add_parser("restore", help="Push a WhatsApp-only restore package to a connected iPhone without wiping other apps.")
-    p_res.add_argument("restore_pkg", help="Path to the restore_pkg directory generated by `repair`.")
+    p_res = sub.add_parser("restore", help="Restore the full patched backup to a connected iPhone via idevicebackup2.")
+    p_res.add_argument("backup_dir", help="Path to the backup_full_fixed directory generated by `repair`.")
     p_res.add_argument("--udid", help="Optional target device UDID (defaults to backup folder name).")
     p_res.add_argument("--yes", action="store_true", help="Skip interactive confirmation prompt.")
     p_res.set_defaults(func=cmd_restore)

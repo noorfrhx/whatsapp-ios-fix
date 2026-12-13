@@ -147,6 +147,9 @@ def create_synthetic_backup(root: Path, udid: str = "TEST-UDID-0001") -> Path:
     )
     mdb.execute("INSERT INTO Files VALUES (?, ?, '', 2, ?)", (root_fid, dom, root_pl))
     mdb.execute("INSERT INTO Files VALUES (?, ?, 'ChatStorage.sqlite', 1, ?)", (db_fid, dom, file_pl))
+    # Include a HomeDomain root entry so backup looks like a complete full backup
+    home_fid = hashlib.sha1(b"HomeDomain-").hexdigest()
+    mdb.execute("INSERT INTO Files VALUES (?, 'HomeDomain', '', 2, ?)", (home_fid, root_pl))
     mdb.commit()
     mdb.close()
     return dev
@@ -186,21 +189,21 @@ class TestWhatsAppIOSFix(unittest.TestCase):
             self.assertEqual(diag_after["pk_mismatches"], [])
             self.assertEqual(diag_after["messages"], 200)
 
-            # Verify partial restore package contains ONLY WhatsApp + 0-byte wal/shm
-            pkg_dev = out_dir / "restore_pkg" / "TEST-UDID-0001"
-            con = sqlite3.connect(pkg_dev / "Manifest.db")
-            rows = con.execute("SELECT fileID, domain, relativePath, flags, file FROM Files ORDER BY relativePath").fetchall()
+            # Verify full patched backup preserves HomeDomain and updates ChatStorage.sqlite metadata
+            patched_dev = out_dir / "backup_full_fixed" / "TEST-UDID-0001"
+            con = sqlite3.connect(patched_dev / "Manifest.db")
+            rows = con.execute("SELECT fileID, domain, relativePath, flags, file FROM Files ORDER BY domain, relativePath").fetchall()
             con.close()
-            rel_paths = [r[2] for r in rows]
-            self.assertEqual(rel_paths, ["", "ChatStorage.sqlite", "ChatStorage.sqlite-shm", "ChatStorage.sqlite-wal"])
-            for fid, _, rp, flags, blob in rows:
-                if flags == 1:
-                    f_on_disk = pkg_dev / fid[:2] / fid
+            domains = {r[1] for r in rows}
+            self.assertIn("HomeDomain", domains)
+            self.assertIn(waf.APP_DOMAINS["whatsapp"], domains)
+            for fid, dom, rp, flags, blob in rows:
+                if flags == 1 and rp == "ChatStorage.sqlite":
+                    f_on_disk = patched_dev / fid[:2] / fid
                     self.assertTrue(f_on_disk.is_file())
+                    self.assertEqual(f_on_disk.stat().st_size, repaired_db.stat().st_size)
                     pl = plistlib.loads(blob)
                     self.assertEqual(pl["$objects"][1]["Size"], f_on_disk.stat().st_size)
-                    if rp.endswith(("-wal", "-shm")):
-                        self.assertEqual(f_on_disk.stat().st_size, 0)
 
 
 if __name__ == "__main__":

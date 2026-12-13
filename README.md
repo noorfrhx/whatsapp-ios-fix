@@ -4,7 +4,7 @@
 
 If your iPhone became slow, hot, or unresponsive after migrating WhatsApp from Android to iOS — with severe typing lag, chats taking seconds to open, WhatsApp crashing when switching apps, or massive battery drain — your `ChatStorage.sqlite` database was likely **poisoned by the transfer tool**.
 
-This open-source tool diagnoses the exact SQLite / Core Data damage inside your local iPhone backup, rebuilds the missing native iOS indexes with **zero message loss**, and packages a **WhatsApp-only partial restore** so you don't have to wipe your iPhone.
+This open-source tool diagnoses the exact SQLite / Core Data damage inside your local iPhone backup, rebuilds the missing native iOS indexes with **zero message loss**, and patches them into a clean, Apple-native full backup copy (using hardlinks so it uses minimal extra disk space) ready to restore cleanly with all your Home Screen layout, settings, apps, and photos intact.
 
 ---
 
@@ -72,11 +72,10 @@ The agent will automatically check your installed tools, check your USB cable sp
 
 ## Requirements
 
-* **macOS** (or Linux/Windows with `libimobiledevice` + `pymobiledevice3`)
-* **Python 3.10+** (uses only the Python standard library for `diagnose` and `repair`)
+* **macOS** (or Linux/Windows with `libimobiledevice`)
+* **Python 3.10+** (uses **only the Python standard library** — zero pip dependencies!)
 * **`idevicebackup2`** (`brew install libimobiledevice` on macOS) — or a standard unencrypted Finder/iTunes local backup
-* **`pymobiledevice3`** (only needed for the WhatsApp-only `restore` step — easiest via `uvx --from pymobiledevice3` or `pip install pymobiledevice3`)
-* **Cable tip:** If you have a USB 3 / Thunderbolt USB-C cable (on iPhone 15 Pro or newer), use it instead of Apple's included USB 2.0 charging cable — it speeds up the initial local backup by ~4–10×.
+* **Cable tip:** If you have a USB 3 / Thunderbolt USB-C cable (on iPhone 15 Pro or newer), use it instead of Apple's included USB 2.0 charging cable — it speeds up backup & restore by ~4–10×.
 
 ---
 
@@ -103,9 +102,9 @@ python3 whatsapp_ios_fix.py diagnose ./backup_full
 
 *(You can also point `diagnose` directly at a single `ChatStorage.sqlite` file, or pass `--app whatsapp` / `--app business`.)*
 
-### 3. Repair & build a WhatsApp-only restore package
+### 3. Repair & build a patched full backup
 
-This copies `ChatStorage.sqlite` into `./fixed_out`, drops junk transfer tables/indexes, enables `PRAGMA auto_vacuum = 2` with `VACUUM`, restores all missing native Core Data indexes, verifies `PRAGMA integrity_check == ok` and **100% row count parity across every table**, and builds a minimal `./fixed_out/restore_pkg` containing **only** the repaired `ChatStorage.sqlite` file(s) + 0-byte `-wal`/`-shm` sidecars (so stale WAL frames on your phone cannot replay over the vacuumed database):
+This copies `ChatStorage.sqlite` into `./fixed_out`, drops junk transfer tables/indexes, enables `PRAGMA auto_vacuum = 2` with `VACUUM`, restores all missing native Core Data indexes, verifies `PRAGMA integrity_check == ok` and **100% row count parity across every table**, and builds `./fixed_out/backup_full_fixed` (hardlinked from `./backup_full` so it uses almost zero extra disk space, with ONLY the repaired `ChatStorage.sqlite` file(s) replaced and `Manifest.db` updated):
 
 ```bash
 python3 whatsapp_ios_fix.py repair ./backup_full --out ./fixed_out
@@ -113,27 +112,27 @@ python3 whatsapp_ios_fix.py repair ./backup_full --out ./fixed_out
 
 Use `--app whatsapp`, `--app business`, or `--app both` (default).
 
-### 4. Restore only WhatsApp back to your iPhone (no device wipe)
+### 4. Restore the patched backup to your iPhone
+
+> **Important (Why we use a full patched backup instead of a stripped `Manifest.db` partial restore):**
+> On modern iOS (iOS 17–27+), pushing a stripped v3.3 `Manifest.db` containing only WhatsApp domains causes iOS to reset your Home Screen layout, settings, and Apple ID session (and passing `--system --settings` on a stripped `Manifest.db` triggers a factory reset). Restoring the **full patched backup** (`backup_full_fixed`) preserves your Home Screen layout, all iOS settings, apps, photos, AND your fixed WhatsApp & WA Business databases in one Apple-native restore.
+> *(Note: Because the backup is unencrypted, iOS will prompt you once to sign back into Apple ID / re-add Apple Pay cards / confirm Siri & Face ID after reboot.)*
 
 Before running `restore`:
 1. **Force-close WhatsApp and/or WhatsApp Business** on your iPhone (swipe them up from the app switcher).
 2. **Temporarily turn off Find My iPhone** (*Settings → [Your Name] → Find My → Find My iPhone → Off*).
-   * *Note: If **Stolen Device Protection** is enabled, Apple enforces a 1-hour security delay before Find My can be disabled. Once the timer finishes, take a quick incremental refresh (`idevicebackup2 backup ./backup_full` — takes seconds) and re-run step 3 so you don't lose messages received during the wait.*
-3. Run the WhatsApp-only partial restore:
+   * *Note: If **Stolen Device Protection** is enabled, Apple enforces a 1-hour security delay before Find My can be disabled. Once the timer finishes, take a quick incremental refresh (`idevicebackup2 backup ./backup_full`) and re-run step 3 so you don't lose messages received during the wait.*
+3. Run the restore:
 
 ```bash
-python3 whatsapp_ios_fix.py restore ./fixed_out/restore_pkg
+python3 whatsapp_ios_fix.py restore ./fixed_out/backup_full_fixed
 ```
 
-Under the hood, this uses Apple's `MobileBackup2` protocol with:
-* `RemoveItemsNotRestored = False` (does not delete your media, other apps, or files)
-* `RestorePreserveSettings = True` & `RestorePreserveCameraRoll = True`
-* `RestoreSystemFiles = False` & `skip_apps = True`
-
-Your iPhone will reboot cleanly (if iOS shows a quick "Restore Completed" prompt, tap Continue and keep existing data). Afterward:
-1. Open WhatsApp / WA Business and confirm everything is snappy and your chats are intact.
-2. Turn **Find My iPhone** back **ON**.
-3. Run a fresh **WhatsApp iCloud Chat Backup** inside WhatsApp Settings so your repaired database replaces the old poisoned one in iCloud!
+Your iPhone will restore and reboot cleanly. Afterward:
+1. Complete the brief Setup Assistant prompts (Apple ID / Face ID / Apple Pay).
+2. Open WhatsApp / WA Business and confirm everything is snappy and your chats are intact.
+3. Turn **Find My iPhone** back **ON**.
+4. Run a fresh **WhatsApp iCloud Chat Backup** inside WhatsApp Settings so your repaired database replaces the old poisoned one in iCloud!
 
 ---
 
@@ -141,8 +140,7 @@ Your iPhone will reboot cleanly (if iOS shows a quick "Restore Completed" prompt
 
 * **Read-only on source:** `diagnose` opens SQLite in `mode=ro` URI mode; `repair` always operates on a fresh copy and never writes to your original backup.
 * **Zero data deletion:** `repair` never deletes rows from `ZWAMESSAGE`, `ZWACHATSESSION`, `ZWAMEDIAITEM`, or any real Core Data table. It asserts exact row-count parity before and after repair and aborts if anything differs.
-* **Safe WAL reset:** The restore package includes 0-byte `ChatStorage.sqlite-wal` and `ChatStorage.sqlite-shm` files so iOS SQLite cleanly opens the newly vacuumed database without replaying stale WAL frames from the old file.
-* **Strict restore guard:** `restore` refuses to proceed if `Manifest.db` contains any domain outside WhatsApp / WhatsApp Business.
+* **No stripped-manifest accidents:** `restore` refuses to proceed if `Manifest.db` is missing `HomeDomain`, preventing accidental settings/Home Screen resets from stripped v3.3 partial manifests.
 
 ---
 
